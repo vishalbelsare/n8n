@@ -2,12 +2,11 @@
 import { computed, ref } from 'vue';
 
 import { useI18n } from '../../composables/useI18n';
+import N8nBadge from '../N8nBadge';
 import N8nCallout from '../N8nCallout';
-import N8nHeading from '../N8nHeading';
 import N8nIcon from '../N8nIcon';
 import N8nLink from '../N8nLink';
-import N8nPopoverReka from '../N8nPopoverReka';
-import N8nTag from '../N8nTag';
+import N8nPopover from '../N8nPopover';
 import N8nText from '../N8nText';
 
 interface SuggestedAction {
@@ -15,7 +14,11 @@ interface SuggestedAction {
 	title: string;
 	description: string;
 	moreInfoLink?: string;
+	/** Text of a link after the description. Clicking it emits `action-click`, as the item does. */
+	actionLabel?: string;
 	completed?: boolean;
+	/** `warning` replaces the empty checkbox with a warning icon, for an item that needs attention. */
+	variant?: 'default' | 'warning';
 }
 
 export interface SuggestedActionsProps {
@@ -24,7 +27,10 @@ export interface SuggestedActionsProps {
 	open: boolean;
 	ignoreAllLabel?: string;
 	popoverAlignment?: 'start' | 'end' | 'center';
+	popoverSideOffset?: number;
 	notice?: string;
+	/** Render an invisible popover anchor instead of the count pill; opening is then fully controlled via `open`. */
+	hideTrigger?: boolean;
 }
 
 interface SuggestedActionsEmits {
@@ -39,6 +45,7 @@ defineOptions({ name: 'N8nSuggestedActions' });
 const props = withDefaults(defineProps<SuggestedActionsProps>(), {
 	ignoreAllLabel: undefined,
 	popoverAlignment: undefined,
+	popoverSideOffset: undefined,
 	notice: undefined,
 });
 
@@ -65,25 +72,35 @@ const handleIgnoreClick = (actionId: string) => {
 </script>
 
 <template>
-	<N8nPopoverReka
-		v-if="completedCount !== actions.length"
+	<N8nPopover
 		:open="open"
 		width="360px"
 		max-height="500px"
 		:align="popoverAlignment"
+		:side-offset="popoverSideOffset"
 		@update:open="$emit('update:open', $event)"
 	>
 		<template #trigger>
-			<div
-				:class="[$style.triggerContainer, open ? $style.activeTrigger : '']"
-				data-test-id="suggested-action-count"
-			>
-				<N8nTag :text="`${completedCount} / ${actions.length}`" />
+			<span v-if="hideTrigger" :class="$style.hiddenTrigger" />
+			<div v-else :class="$style.triggerContainer" data-test-id="suggested-action-count">
+				<N8nBadge :class="[$style.countBadge, { [$style.activeTrigger]: open }]" size="small">
+					{{ completedCount }} / {{ actions.length }}
+				</N8nBadge>
 			</div>
 		</template>
 		<template #content>
 			<div :class="$style.popoverContent">
-				<N8nHeading tag="h4">{{ title }}</N8nHeading>
+				<div :class="$style.header">
+					<N8nText tag="h4" step="md">{{ title }}</N8nText>
+					<N8nLink
+						theme="text"
+						:title="t('generic.close')"
+						data-test-id="suggested-actions-close"
+						@click.prevent.stop="emit('update:open', false)"
+					>
+						<N8nIcon icon="x" size="large" />
+					</N8nLink>
+				</div>
 				<N8nCallout v-if="notice" theme="warning">{{ notice }}</N8nCallout>
 				<div
 					v-for="action in actions"
@@ -101,6 +118,12 @@ const handleIgnoreClick = (actionId: string) => {
 				>
 					<div :class="$style.checkboxContainer">
 						<N8nIcon v-if="action.completed" icon="circle-check" color="success" />
+						<N8nIcon
+							v-else-if="action.variant === 'warning'"
+							icon="triangle-alert"
+							color="warning"
+							data-test-id="suggested-action-warning-icon"
+						/>
 						<N8nIcon v-else icon="circle" color="foreground-dark" />
 					</div>
 					<div :class="$style.actionItemBody">
@@ -121,6 +144,16 @@ const handleIgnoreClick = (actionId: string) => {
 								>
 									{{ t('generic.moreInfo') }}
 								</N8nLink>
+								<!-- A button that looks like a link: it runs the action and opens no page. -->
+								<button
+									v-if="action.actionLabel"
+									type="button"
+									:class="$style.actionLabel"
+									data-test-id="suggested-action-label"
+									@click.stop="handleActionClick(action)"
+								>
+									{{ action.actionLabel }}
+								</button>
 							</N8nText>
 						</div>
 					</div>
@@ -146,26 +179,53 @@ const handleIgnoreClick = (actionId: string) => {
 				</div>
 			</div>
 		</template>
-	</N8nPopoverReka>
+	</N8nPopover>
 </template>
 
 <style lang="scss" module>
+.actionLabel {
+	padding: 0;
+	border: none;
+	background: none;
+	font: inherit;
+	color: var(--color--text);
+	text-decoration: underline;
+	cursor: pointer;
+
+	&:hover {
+		color: var(--color--primary);
+	}
+}
+
 .triggerContainer {
 	display: inline-block;
 	position: relative;
-	--tag-height: 24px;
+	cursor: pointer;
 }
 
-.activeTrigger {
-	--tag-text-color: var(--color-primary);
-	--tag-border-color: var(--color-primary);
+.hiddenTrigger {
+	display: block;
+	width: 0;
+	height: 0;
+}
+
+.countBadge.activeTrigger {
+	--n8n-badge--text-color: var(--color--primary);
+	--n8n-badge--border-color: var(--color--primary);
 }
 
 .popoverContent {
 	display: flex;
 	flex-direction: column;
-	gap: var(--spacing-s);
-	padding: var(--spacing-m) var(--spacing-s);
+	gap: var(--spacing--sm);
+	padding: var(--spacing--md) var(--spacing--sm);
+}
+
+.header {
+	display: flex;
+	align-items: flex-start;
+	justify-content: space-between;
+	gap: var(--spacing--2xs);
 }
 
 .actionItem {
@@ -174,7 +234,9 @@ const handleIgnoreClick = (actionId: string) => {
 	transition:
 		opacity 0.3s ease,
 		filter 0.3s ease;
-	border-bottom: var(--border-base);
+	&:not(:last-child) {
+		border-bottom: var(--border);
+	}
 
 	&.ignoring {
 		opacity: 0.5;
@@ -189,12 +251,12 @@ const handleIgnoreClick = (actionId: string) => {
 		cursor: pointer;
 
 		.actionHeader {
-			color: var(--color-primary);
+			color: var(--color--primary);
 		}
 
 		&:has(a:hover) {
 			.actionHeader {
-				color: var(--color-text-dark);
+				color: var(--color--text--shade-1);
 			}
 		}
 	}
@@ -204,15 +266,15 @@ const handleIgnoreClick = (actionId: string) => {
 	display: flex;
 	flex-direction: column;
 	flex-grow: 1;
-	padding-bottom: var(--spacing-s);
+	padding-bottom: var(--spacing--sm);
 }
 
 .checkboxContainer {
 	padding-top: 1px;
-	padding-right: var(--spacing-xs);
+	padding-right: var(--spacing--xs);
 }
 
 .ignoreAllContainer {
-	padding-left: var(--spacing-5xs);
+	padding-left: var(--spacing--5xs);
 }
 </style>

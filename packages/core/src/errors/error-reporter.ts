@@ -1,12 +1,26 @@
-import { inProduction, inTest, Logger } from '@n8n/backend-common';
+import { inTest, Logger } from '@n8n/backend-common';
+import { isAxiosError } from '@n8n/backend-network';
 import { type InstanceType } from '@n8n/constants';
 import { Service } from '@n8n/di';
-import type { ReportingOptions } from '@n8n/errors';
-import type { ErrorEvent, EventHint } from '@sentry/core';
-import type { NodeOptions } from '@sentry/node';
-import { AxiosError } from 'axios';
-import { ApplicationError, ExecutionCancelledError, BaseError } from 'n8n-workflow';
+import type { ErrorLevel, ReportingOptions } from '@n8n/errors';
+import type { DataCollection, ErrorEvent, EventHint, Integration } from '@sentry/core';
+import type Sentry from '@sentry/node';
+import { ApplicationError, ExecutionCancelledError } from 'n8n-workflow';
+import { BaseError, UnexpectedError } from '@n8n/errors';
+import { LruCache } from '@n8n/utils/lru-cache';
 import { createHash } from 'node:crypto';
+
+import {
+	Tracing,
+	SentryTracing,
+	buildBeforeSendTransaction,
+	buildTracesSampler,
+	shouldIgnoreIncomingRequest,
+	shouldIgnoreOutgoingRequest,
+	DEFAULT_SLOW_SPAN_THRESHOLD_MS,
+} from '@/observability';
+
+type SentryIntegration = 'Redis' | 'Postgres' | 'Http' | 'Express';
 
 type ErrorReporterInitOptions = {
 	serverType: InstanceType | 'task_runner';
@@ -19,11 +33,41 @@ type ErrorReporterInitOptions = {
 	/** Whether to enable event loop block detection, if Sentry is enabled. */
 	withEventLoopBlockDetection: boolean;
 
+	/** Threshold in ms for event loop block detection. Only used if `withEventLoopBlockDetection` is true. */
+	eventLoopBlockThreshold?: number;
+
+	/** Max event loop block events per hour per instance. Only used if `withEventLoopBlockDetection` is true. */
+	eventLoopBlockMaxEventsPerHour?: number;
+
+	/** Sample rate for Sentry traces (0.0 to 1.0). 0 means disabled */
+	tracesSampleRate: number;
+
+	/** Threshold in ms below which non-errored `db`/`http.client` spans are dropped. */
+	slowSpanThresholdMs?: number;
+
+	/** Production webhook endpoint path segment (e.g. `webhook`), used to sample webhook traces. */
+	webhookEndpoint?: string;
+
+	/** Sample rate (0.0 to 1.0) for successful production webhook transaction traces. */
+	webhookTracesSampleRate?: number;
+
+	/** Whether to profile every traced request. */
+	profilingEnabled: boolean;
+
 	/**
 	 * Function to allow filtering out errors before they are sent to Sentry.
 	 * Return true if the error should be filtered out.
 	 */
 	beforeSendFilter?: (event: ErrorEvent, hint: EventHint) => boolean;
+
+	/**
+	 * Integrations eligible for enablement. `tracesSampleRate` still determines
+	 * whether they are actually enabled or not.
+	 */
+	eligibleIntegrations?: Partial<Record<SentryIntegration, boolean>>;
+
+	/** Health endpoint path */
+	healthEndpoint?: string;
 };
 
 const ONE_DAY_IN_MS = 24 * 60 * 60 * 1000;
@@ -31,18 +75,147 @@ const SIX_WEEKS_IN_MS = 6 * 7 * ONE_DAY_IN_MS;
 const RELEASE_EXPIRATION_WARNING =
 	'Error tracking disabled because this release is older than 6 weeks.';
 
+const SENTRY_MAX_VALUE_LENGTH = 500;
+
+export const MAX_SEEN_ERRORS = 1000;
+
+const TRACING_INTEGRATIONS: Array<{
+	name: SentryIntegration;
+	injectsChannels: boolean;
+	create: (sentry: typeof Sentry) => Integration;
+}> = [
+	{
+		name: 'Http',
+		injectsChannels: false,
+		create: (sentry) =>
+			sentry.httpIntegration({
+				ignoreIncomingRequests: shouldIgnoreIncomingRequest,
+				ignoreOutgoingRequests: shouldIgnoreOutgoingRequest,
+			}),
+	},
+	{ name: 'Postgres', injectsChannels: true, create: (sentry) => sentry.postgresIntegration() },
+	{ name: 'Redis', injectsChannels: true, create: (sentry) => sentry.redisIntegration() },
+	{ name: 'Express', injectsChannels: true, create: (sentry) => sentry.expressIntegration() },
+];
+
+const PII_KEY_SNIPPETS = ['forwarded', '-ip', 'remote-', 'via', '-user'];
+
+const DATA_COLLECTION_WITHOUT_PII: DataCollection = {
+	userInfo: false,
+	cookies: false,
+	httpHeaders: {
+		request: { deny: PII_KEY_SNIPPETS },
+		response: { deny: PII_KEY_SNIPPETS },
+	},
+	httpBodies: [],
+	urlQueryParams: { deny: PII_KEY_SNIPPETS },
+	genAI: { inputs: false, outputs: false },
+	databaseQueryData: false,
+	queues: false,
+	graphQL: { document: false, variables: false },
+	frameContextLines: 7,
+};
+
+const PNPM_NESTED_FRAME_RE = /.*\/node_modules\/\.pnpm\/[^/]+\/node_modules\//;
+const N8N_CLI_INSTALL_PREFIX = '/usr/local/lib/node_modules/n8n/';
+
+type ErrorReportingOptions = ReportingOptions & {
+	/**
+	 * Capture in a forked Sentry isolation scope, dropping any ambient HTTP
+	 * request context. Use for errors reported from background work, which would
+	 * otherwise inherit whatever unrelated request is active at capture time.
+	 */
+	shouldIsolate?: boolean;
+	/** Groups the event into the Sentry issue for this key, instead of Sentry's default grouping. */
+	fingerprint?: string[];
+};
+
+/**
+ * Normalises a Sentry stack-frame filename so that pnpm-nested dependency
+ * paths and the n8n CLI install prefix become stable `app:///` roots. This
+ * lets Sentry code mappings match `n8n-core`, `n8n-nodes-base`, and cli
+ * frames without depending on the per-release pnpm peer-deps hash segment.
+ */
+export function normalizeFrameFilename(filename: string): string {
+	return filename
+		.replace(PNPM_NESTED_FRAME_RE, 'app:///')
+		.replace(N8N_CLI_INSTALL_PREFIX, 'app:///');
+}
+
+function isIgnoredSqliteError(error: unknown) {
+	return (
+		error instanceof Error &&
+		error.name === 'QueryFailedError' &&
+		typeof error.message === 'string' &&
+		['SQLITE_FULL', 'SQLITE_IOERR'].some((errMsg) => error.message.includes(errMsg))
+	);
+}
+
+/**
+ * Whether Sentry should receive this error. `ErrorReporter.beforeSend` and
+ * callers that report a modified copy of an error share these drop rules.
+ */
+export function shouldReportError(error: unknown): boolean {
+	if (error instanceof ExecutionCancelledError) return false;
+	// oxlint-disable-next-line typescript/no-deprecated
+	if (isAxiosError(error)) return false;
+	if (error instanceof BaseError && !error.shouldReport) return false;
+	if (isIgnoredSqliteError(error)) return false;
+
+	if (
+		(error instanceof ApplicationError || error instanceof BaseError) &&
+		(error.level === 'warning' || error.level === 'info')
+	) {
+		return false;
+	}
+
+	// Underlying errors propagating from dependencies like ai-assistant-sdk
+	if (
+		error instanceof Error &&
+		'cause' in error &&
+		error.cause instanceof Error &&
+		'level' in error.cause &&
+		(error.cause.level === 'warning' || error.cause.level === 'info')
+	) {
+		return false;
+	}
+
+	return true;
+}
+
+function extractStackFrames(stack: string): string {
+	const framesStart = stack.indexOf('\n    at ');
+	if (framesStart !== -1) {
+		return stack.slice(framesStart + 1);
+	}
+	const firstNewline = stack.indexOf('\n');
+	return firstNewline !== -1 ? stack.slice(firstNewline + 1) : stack;
+}
+
 @Service()
 export class ErrorReporter {
 	private expirationTimer?: NodeJS.Timeout;
 
-	/** Hashes of error stack traces, to deduplicate error reports. */
-	private seenErrors = new Set<string>();
+	/** Bounded cache of error stack-frame hashes, to deduplicate error reports. */
+	private seenErrors = new LruCache<string, symbol>(MAX_SEEN_ERRORS);
 
-	private report: (error: Error | string, options?: ReportingOptions) => void;
+	/**
+	 * Errors reserved in `seenErrors` before `captureException`, mapped to their hash and token.
+	 * Lets `beforeSend` skip re-checking deduplication for them and roll back the reservation if
+	 * the event is dropped before being sent.
+	 */
+	private capturedByReporter = new WeakMap<Error, { hash: string; token: symbol }>();
+
+	private report: (error: Error | string, options?: ErrorReportingOptions) => void;
 
 	private beforeSendFilter?: (event: ErrorEvent, hint: EventHint) => boolean;
 
-	constructor(private readonly logger: Logger) {
+	private sentryActive = false;
+
+	constructor(
+		private readonly logger: Logger,
+		private readonly tracing: Tracing,
+	) {
 		// eslint-disable-next-line @typescript-eslint/unbound-method
 		this.report = this.defaultReport;
 	}
@@ -53,8 +226,13 @@ export class ErrorReporter {
 
 			const { executionId } = options ?? {};
 			const context = executionId ? ` (execution ${executionId})` : '';
+			const log = this.getLogMethod(this.resolveReportLevel(error, options));
+
+			// Prevent infinite loops in cyclic cause chains.
+			const seen = new Set<Error>();
 
 			do {
+				seen.add(e);
 				let stack = '';
 				let meta = undefined;
 				if (e instanceof ApplicationError || e instanceof BaseError) {
@@ -62,14 +240,34 @@ export class ErrorReporter {
 						stack = `\n${e.stack}\n`;
 					}
 					meta = e.extra;
+				} else if (e.stack) {
+					stack = `\n${e.stack}\n`;
 				}
 				const msg = [e.message + context, stack].join('');
 				// Default to logging the error if option is not specified
 				if (options?.shouldBeLogged ?? true) {
-					this.logger.error(msg, meta);
+					log(msg, meta);
 				}
 				e = e.cause as Error;
-			} while (e);
+			} while (e && !seen.has(e));
+		}
+	}
+
+	/** Matches the level that the Sentry path assigns to the event. */
+	private resolveReportLevel(error: Error, options?: ReportingOptions): ErrorLevel {
+		if (options?.level && options.level !== 'error') return options.level;
+		if (error instanceof ApplicationError || error instanceof BaseError) return error.level;
+		return 'error';
+	}
+
+	private getLogMethod(level: ErrorLevel) {
+		switch (level) {
+			case 'info':
+				return this.logger.info.bind(this.logger);
+			case 'warning':
+				return this.logger.warn.bind(this.logger);
+			default:
+				return this.logger.error.bind(this.logger);
 		}
 	}
 
@@ -88,6 +286,15 @@ export class ErrorReporter {
 		serverName,
 		releaseDate,
 		withEventLoopBlockDetection,
+		eventLoopBlockThreshold,
+		eventLoopBlockMaxEventsPerHour,
+		profilingEnabled,
+		tracesSampleRate,
+		slowSpanThresholdMs = DEFAULT_SLOW_SPAN_THRESHOLD_MS,
+		webhookEndpoint,
+		webhookTracesSampleRate,
+		eligibleIntegrations = {},
+		healthEndpoint = '/healthz',
 	}: ErrorReporterInitOptions) {
 		if (inTest) return;
 
@@ -108,8 +315,9 @@ export class ErrorReporter {
 					this.logger.warn(RELEASE_EXPIRATION_WARNING);
 					// eslint-disable-next-line @typescript-eslint/unbound-method
 					this.report = this.defaultReport;
+					this.sentryActive = false;
 				} else {
-					this.expirationTimer = setTimeout(checkForExpiration, ONE_DAY_IN_MS);
+					this.expirationTimer = setTimeout(checkForExpiration, ONE_DAY_IN_MS).unref();
 				}
 			};
 			checkForExpiration();
@@ -120,33 +328,96 @@ export class ErrorReporter {
 		// Collect longer stacktraces
 		Error.stackTraceLimit = 50;
 
-		const { init, captureException, setTag } = await import('@sentry/node');
-		const { requestDataIntegration, rewriteFramesIntegration } = await import('@sentry/node');
+		const sentry = await import('@sentry/node');
+		const {
+			init,
+			captureException,
+			setTag,
+			setUser,
+			requestDataIntegration,
+			rewriteFramesIntegration,
+			withIsolationScope,
+		} = sentry;
 
-		const enabledIntegrations = [
-			'InboundFilters',
-			'FunctionToString',
-			'LinkedErrors',
-			'OnUnhandledRejection',
-			'ContextLines',
-		];
+		const isTracingEnabled = tracesSampleRate > 0;
+		const tracingIntegrations = isTracingEnabled
+			? TRACING_INTEGRATIONS.filter(({ name }) => !!eligibleIntegrations[name])
+			: [];
+		if (isTracingEnabled) {
+			this.tracing.setTracingImplementation(new SentryTracing(sentry));
+		}
+
+		const shouldInjectChannels = tracingIntegrations.some(({ injectsChannels }) => injectsChannels);
+
+		if (profilingEnabled && !isTracingEnabled) {
+			this.logger.warn('Profiling is enabled but tracing is disabled. Profiling will not work.');
+		}
 
 		const eventLoopBlockIntegration = withEventLoopBlockDetection
-			? await this.getEventLoopBlockIntegration()
+			? // The EventLoopBlockIntegration doesn't automatically include the
+				// same tags, so we set them explicitly.
+				await this.getEventLoopBlockIntegration(
+					{
+						server_name: serverName,
+						server_type: serverType,
+					},
+					eventLoopBlockThreshold,
+					eventLoopBlockMaxEventsPerHour,
+				)
 			: [];
+
+		const profilingIntegration = profilingEnabled ? await this.getProfilingIntegration() : [];
 
 		init({
 			dsn,
 			release,
 			environment,
-			tracesSampleRate: inProduction ? 0.01 : 0,
 			serverName,
-			beforeBreadcrumb: () => null,
-			beforeSend: this.beforeSend.bind(this) as NodeOptions['beforeSend'],
-			integrations: (integrations) => [
-				...integrations.filter(({ name }) => enabledIntegrations.includes(name)),
-				rewriteFramesIntegration({ root: '/' }),
+			maxValueLength: SENTRY_MAX_VALUE_LENGTH,
+			dataCollection: DATA_COLLECTION_WITHOUT_PII,
+			enableRuntimeChannelInjection: shouldInjectChannels,
+			enableOpenTelemetrySetup: false,
+			tracePropagationTargets: [],
+			...(isTracingEnabled
+				? {
+						traceLifecycle: 'static',
+						tracesSampler: buildTracesSampler(tracesSampleRate),
+						// oxlint-disable-next-line typescript/no-deprecated -- This hook filters transactions in the static trace lifecycle.
+						beforeSendTransaction: buildBeforeSendTransaction(
+							slowSpanThresholdMs,
+							webhookEndpoint && webhookTracesSampleRate !== undefined
+								? { endpoint: webhookEndpoint, sampleRate: webhookTracesSampleRate }
+								: undefined,
+						),
+					}
+				: {}),
+			...(profilingEnabled ? { profileSessionSampleRate: 1, profileLifecycle: 'trace' } : {}),
+			beforeSend: this.beforeSend.bind(this),
+			ignoreSpans: [
+				`GET ${healthEndpoint}`,
+				'GET /metrics',
+				'SET search_path TO',
+				{ op: /^(middleware|router|handler)$/ },
+			],
+			defaultIntegrations: false,
+			integrations: [
+				sentry.eventFiltersIntegration(),
+				sentry.functionToStringIntegration(),
+				sentry.linkedErrorsIntegration(),
+				sentry.onUnhandledRejectionIntegration(),
+				sentry.contextLinesIntegration(),
+				...tracingIntegrations.map(({ create }) => create(sentry)),
+				rewriteFramesIntegration({
+					root: '/',
+					iteratee: (frame) => {
+						if (frame.filename) {
+							frame.filename = normalizeFrameFilename(frame.filename);
+						}
+						return frame;
+					},
+				}),
 				requestDataIntegration({
+					// oxlint-disable-next-line typescript/no-deprecated -- Keep explicit request-data exclusions for this integration.
 					include: {
 						cookies: false,
 						data: false,
@@ -156,13 +427,46 @@ export class ErrorReporter {
 					},
 				}),
 				...eventLoopBlockIntegration,
+				...profilingIntegration,
 			],
 		});
 
 		setTag('server_type', serverType);
 
-		this.report = (error, options) => captureException(error, options);
+		if (serverName) {
+			setUser({ id: serverName });
+		}
+
+		this.report = (error, options) => {
+			if (!shouldReportError(error)) return;
+			if (error instanceof Error && !this.reserveError(error)) return;
+
+			try {
+				if (options?.shouldIsolate) {
+					// The fork is a clone of the ambient isolation scope, so instance-level
+					// tags and user identity survive while request metadata is dropped.
+					withIsolationScope((isolationScope) => {
+						isolationScope.clearBreadcrumbs();
+						isolationScope.setSDKProcessingMetadata({
+							normalizedRequest: undefined,
+							ipAddress: undefined,
+						});
+						captureException(error, options);
+					});
+					return;
+				}
+				captureException(error, options);
+			} catch (captureError) {
+				this.releaseReservedError(error);
+				throw captureError;
+			}
+		};
+		this.sentryActive = true;
 		this.beforeSendFilter = beforeSendFilter;
+	}
+
+	isSentryActive() {
+		return this.sentryActive;
 	}
 
 	async beforeSend(event: ErrorEvent, hint: EventHint) {
@@ -174,51 +478,39 @@ export class ErrorReporter {
 			originalException = await originalException.catch((error) => error as Error);
 		}
 
-		if (
-			this.beforeSendFilter?.(event, {
-				...hint,
-				originalException,
-			})
-		) {
+		try {
+			if (
+				this.beforeSendFilter?.(event, {
+					...hint,
+					originalException,
+				})
+			) {
+				this.releaseReservedError(originalException);
+				return null;
+			}
+		} catch (error) {
+			this.releaseReservedError(originalException);
+			throw error;
+		}
+
+		if (!shouldReportError(originalException)) {
+			this.releaseReservedError(originalException);
 			return null;
 		}
 
-		if (originalException instanceof AxiosError) return null;
-
-		if (originalException instanceof BaseError) {
-			if (!originalException.shouldReport) return null;
-
-			this.extractEventDetailsFromN8nError(event, originalException);
-		}
-
-		if (this.isIgnoredSqliteError(originalException)) return null;
 		if (originalException instanceof ApplicationError || originalException instanceof BaseError) {
-			if (this.isIgnoredN8nError(originalException)) return null;
-
 			this.extractEventDetailsFromN8nError(event, originalException);
 		}
 
-		if (
-			originalException instanceof Error &&
-			'cause' in originalException &&
-			originalException.cause instanceof Error &&
-			'level' in originalException.cause &&
-			(originalException.cause.level === 'warning' || originalException.cause.level === 'info')
-		) {
-			// handle underlying errors propagating from dependencies like ai-assistant-sdk
-			return null;
-		}
-
-		if (originalException instanceof Error && originalException.stack) {
-			const eventHash = createHash('sha1').update(originalException.stack).digest('base64');
-			if (this.seenErrors.has(eventHash)) return null;
-			this.seenErrors.add(eventHash);
+		if (originalException instanceof Error) {
+			const alreadyDeduplicated = this.capturedByReporter.delete(originalException);
+			if (!alreadyDeduplicated && this.isDuplicateError(originalException)) return null;
 		}
 
 		return event;
 	}
 
-	error(e: unknown, options?: ReportingOptions) {
+	error(e: unknown, options?: ErrorReportingOptions) {
 		if (e instanceof ExecutionCancelledError) return;
 		const toReport = this.wrap(e);
 		if (toReport) this.report(toReport, options);
@@ -228,28 +520,48 @@ export class ErrorReporter {
 		this.error(warning, { ...options, level: 'warning' });
 	}
 
-	info(msg: string, options?: ReportingOptions) {
+	info(msg: string, options?: ErrorReportingOptions) {
 		this.report(msg, { ...options, level: 'info' });
 	}
 
 	private wrap(e: unknown) {
 		if (e instanceof Error) return e;
-		if (typeof e === 'string') return new ApplicationError(e);
+		if (typeof e === 'string') return new UnexpectedError(e);
 		return;
 	}
 
-	/** @returns true if the error should be filtered out */
-	private isIgnoredSqliteError(error: unknown) {
-		return (
-			error instanceof Error &&
-			error.name === 'QueryFailedError' &&
-			typeof error.message === 'string' &&
-			['SQLITE_FULL', 'SQLITE_IOERR'].some((errMsg) => error.message.includes(errMsg))
-		);
+	private getStackHash(error: Error): string | undefined {
+		if (!error.stack) return undefined;
+		const frames = extractStackFrames(error.stack);
+		return createHash('sha1').update(`${error.name}\n${frames}`).digest('base64');
 	}
 
-	private isIgnoredN8nError(error: ApplicationError | BaseError) {
-		return error.level === 'warning' || error.level === 'info';
+	private reserveError(error: Error): boolean {
+		const eventHash = this.getStackHash(error);
+		if (!eventHash) return true;
+		if (this.seenErrors.get(eventHash) !== undefined) return false;
+		const token = Symbol();
+		this.seenErrors.set(eventHash, token);
+		this.capturedByReporter.set(error, { hash: eventHash, token });
+		return true;
+	}
+
+	private releaseReservedError(error: unknown): void {
+		if (!(error instanceof Error)) return;
+		const reservation = this.capturedByReporter.get(error);
+		if (!reservation) return;
+		this.capturedByReporter.delete(error);
+		if (this.seenErrors.peek(reservation.hash) === reservation.token) {
+			this.seenErrors.delete(reservation.hash);
+		}
+	}
+
+	private isDuplicateError(error: Error): boolean {
+		const eventHash = this.getStackHash(error);
+		if (!eventHash) return false;
+		if (this.seenErrors.get(eventHash) !== undefined) return true;
+		this.seenErrors.set(eventHash, Symbol());
+		return false;
 	}
 
 	private extractEventDetailsFromN8nError(
@@ -257,18 +569,42 @@ export class ErrorReporter {
 		originalException: ApplicationError | BaseError,
 	) {
 		const { level, extra, tags } = originalException;
-		event.level = level;
+		// Sentry initializes exception events at `error`. A different level was
+		// explicitly supplied in the capture context and must take precedence.
+		if (event.level === undefined || event.level === 'error') event.level = level;
 		if (extra) event.extra = { ...event.extra, ...extra };
 		if (tags) event.tags = { ...event.tags, ...tags };
 	}
 
-	private async getEventLoopBlockIntegration() {
+	private async getEventLoopBlockIntegration(
+		tags: Record<string, string>,
+		threshold?: number,
+		maxEventsPerHour?: number,
+	) {
 		try {
 			const { eventLoopBlockIntegration } = await import('@sentry/node-native');
-			return [eventLoopBlockIntegration()];
+			return [
+				eventLoopBlockIntegration({
+					...(threshold ? { threshold } : {}),
+					...(maxEventsPerHour ? { maxEventsPerHour } : {}),
+					staticTags: tags,
+				}),
+			];
 		} catch {
-			this.logger.debug(
+			this.logger.warn(
 				"Sentry's event loop block integration is disabled, because the native binary for `@sentry/node-native` was not found",
+			);
+			return [];
+		}
+	}
+
+	private async getProfilingIntegration() {
+		try {
+			const { nodeProfilingIntegration } = await import('@sentry/profiling-node');
+			return [nodeProfilingIntegration()];
+		} catch {
+			this.logger.warn(
+				'Sentry profiling is disabled, because the `@sentry/profiling-node` package was not found',
 			);
 			return [];
 		}

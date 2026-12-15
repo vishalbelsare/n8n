@@ -8,7 +8,6 @@ packages/cli/templates/form-trigger.handlebars
 packages/cli/templates/form-trigger-completion.handlebars
 packages/cli/templates/form-trigger-409.handlebars
 packages/cli/templates/form-trigger-404.handlebars
-cypress/fixtures
 CHANGELOG.md
 .github/pull_request_template.md
 # Ignored for now
@@ -17,6 +16,8 @@ CHANGELOG.md
 **/*.ts
 **/*.js
 **/*.json
+# Over Biome's 1 MiB file size limit, so Prettier formats it
+!packages/frontend/@n8n/i18n/src/locales/en.json
 **/*.jsonc
 
 # Auto-generated

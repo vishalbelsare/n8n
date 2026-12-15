@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from 'zod/v4';
 
 import { CommaSeparatedStringArray } from '../custom-types';
 import { Config, Env, Nested } from '../decorators';
@@ -7,22 +7,64 @@ import { Config, Env, Nested } from '../decorators';
 export const LOG_SCOPES = [
 	'concurrency',
 	'external-secrets',
+	'instance-registry',
 	'license',
+	'mcp',
 	'multi-main-setup',
 	'pruning',
 	'pubsub',
 	'push',
+	'quick-connect',
 	'redis',
 	'scaling',
 	'waiting-executions',
 	'task-runner',
+	'task-runner-js',
+	'task-runner-py',
 	'insights',
+	'workflow-statistics',
+	'execution-ledger',
 	'workflow-activation',
 	'ssh-client',
-	'data-store',
+	'data-table',
+	'durable-leases',
 	'cron',
 	'community-nodes',
-	'legacy-sqlite-execution-recovery',
+	'chat-hub',
+	'breaking-changes',
+	'circuit-breaker',
+	'source-control',
+	'promotions',
+	'dynamic-credentials',
+	'workflow-history-compaction',
+	'data-table-csv-import',
+	'ssrf-protection',
+	'token-exchange',
+	'instance-ai',
+	'agents',
+	'sub-agent-eval',
+	'instance-version-history',
+	'instance-settings-loader',
+	'instance-registry',
+	'expression-engine',
+	'encryption-key-manager',
+	'oauth-jwe',
+	'mcp-registry',
+	'workflow-publication',
+	'poll-trigger',
+	'metrics',
+	'scheduler',
+	'system-tasks',
+	'enqueued-execution-recovery',
+	'memory-guard',
+	'engine-v2',
+	'policy',
+	'activity-log',
+	'instance-reporting',
+	'idempotency-key',
+	'inbound-auth',
+	'knowledge',
+	'model-usage',
 ] as const;
 
 export type LogScope = (typeof LOG_SCOPES)[number];
@@ -112,9 +154,11 @@ export class LoggingConfig {
 	 * - `redis`
 	 * - `scaling`
 	 * - `waiting-executions`
-	 * - `task-runner`
+	 * - `task-runner-js`
+	 * - `task-runner-py`
 	 * - `workflow-activation`
 	 * - `insights`
+	 * - `chat-hub`
 	 *
 	 * @example
 	 * `N8N_LOG_SCOPES=license`
